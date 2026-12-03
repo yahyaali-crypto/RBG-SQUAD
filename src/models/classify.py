@@ -4,9 +4,14 @@ UC-01 Classify the Driver's Behavior.
 Combines UC-03 (distraction) and UC-04 (drowsiness) into ONE overall result:
 safe and alert, distracted, drowsy, or unable to determine (BR-01).
 
+Each model only runs on the kind of image it was trained on, so the caller
+says which kind of image it is:
+  "cabin"  whole driver seat (like State Farm)  -> distraction model only
+  "face"   close-up of the face (like FL3D)      -> drowsiness model only
+
 In code:       from src.models.classify import classify_driver
-               classify_driver("path/to/image.jpg")
-Command line:  python -m src.models.classify path/to/image.jpg
+               classify_driver("path/to/image.jpg", "cabin")
+Command line:  python -m src.models.classify path/to/image.jpg cabin
 """
 import json
 import sys
@@ -15,10 +20,11 @@ from pathlib import Path
 from src.models.predict import predict_distraction
 
 ESTIMATE_NOTE = "This is an estimate, not a guaranteed result."  # BR-05
+IMAGE_TYPES = ("cabin", "face")
 
 
 def get_drowsiness(image_path):
-    """UC-04 result from Ali's model, or None if it is not available yet.
+    """UC-04 result from Ali's model, or None if his code is not available.
 
     Ali's file src/models/predict_drowsiness.py provides
     predict_drowsiness(image_path) returning:
@@ -48,6 +54,17 @@ def _status(model_result):
     if model_result["category"] == "unable to determine":
         return "could not be checked"
     return "checked"
+
+
+def _headline(r):
+    """Short title for the app to show in large text."""
+    if r["overall"] == "unable to determine":
+        return "Unable to determine"
+    if r["overall"] == "safe and alert":
+        return "Safe and alert"
+    if r["behavior"]:
+        return r["behavior"]
+    return f"{r['overall'].capitalize()} (specific behavior unclear)"  # BR-03
 
 
 def _message(r):
@@ -108,27 +125,46 @@ def combine(distraction, drowsiness):
 
     result["distraction_checked"] = d_status
     result["drowsiness_checked"] = z_status
+    result["headline"] = _headline(result)
     result["message"] = _message(result)
     return result
 
 
-def classify_driver(image_path):
-    """Full UC-01 flow, including the exception flows 6.1 and 6.2."""
+def _error(code, headline, message, details=None):
+    """Result for when no analysis could be done. 'overall' is None."""
+    result = {"overall": None, "error": code, "headline": headline, "message": message}
+    if details:
+        result["details"] = details
+    return result
+
+
+def classify_driver(image_path, image_type):
+    """Full UC-01 flow. image_type is 'cabin' or 'face'."""
+    if image_type not in IMAGE_TYPES:
+        return _error("bad_image_type", "Unknown image type",
+                      f"Image type must be one of {IMAGE_TYPES}, got {image_type!r}.")
     path = Path(image_path)
     if not path.is_file():  # 6.1 No image is available
-        return {"overall": None, "error": "no_image",
-                "message": "No image found. Please upload a driver image first."}
-    try:
-        distraction = predict_distraction(path)
-        drowsiness = get_drowsiness(path)
-    except Exception as e:  # 6.2 AI model cannot be used
-        return {"overall": None, "error": "model_unavailable",
-                "message": "The analysis cannot be done right now. Please try again later.",
-                "details": str(e)}
+        return _error("no_image", "No image",
+                      "No image found. Please upload a driver image first.")
+    try:  # 6.2 AI model cannot be used
+        if image_type == "cabin":
+            distraction, drowsiness = predict_distraction(path), None
+        else:
+            distraction, drowsiness = None, get_drowsiness(path)
+            if drowsiness is None:
+                raise RuntimeError("Drowsiness model code (predict_drowsiness.py) is not available.")
+    except Exception as e:
+        return _error("model_unavailable", "Analysis unavailable",
+                      "The analysis cannot be done right now. Please try again later.", str(e))
     result = combine(distraction, drowsiness)
+    result["image_type"] = image_type
     result["details"] = {"distraction": distraction, "drowsiness": drowsiness}
     return result
 
 
 if __name__ == "__main__":
-    print(json.dumps(classify_driver(sys.argv[1]), indent=2))
+    if len(sys.argv) != 3:
+        print("Usage: python -m src.models.classify <image_path> <cabin|face>")
+        sys.exit(1)
+    print(json.dumps(classify_driver(sys.argv[1], sys.argv[2]), indent=2))
